@@ -1,3 +1,4 @@
+// Temporary staging verification of fork publishing.
 import type ResponsiveLayoutResult from '@hooks/useResponsiveLayout/types';
 
 import {
