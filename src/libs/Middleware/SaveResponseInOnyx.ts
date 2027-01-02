@@ -1,5 +1,6 @@
 import {READ_COMMANDS, SIDE_EFFECT_REQUEST_COMMANDS, WRITE_COMMANDS} from '@libs/API/types';
 import Log from '@libs/Log';
+import {getCurrentRequest} from '@libs/Network/SequentialQueue';
 
 import {reconnectApp} from '@userActions/App';
 import * as OnyxUpdates from '@userActions/OnyxUpdates';
@@ -39,8 +40,15 @@ const requestsToApplyWithoutAdvancingLastUpdateID = new Set<string>([
     READ_COMMANDS.SIGN_IN_WITH_SUPPORT_AUTH_TOKEN,
 ]);
 
-const SaveResponseInOnyx: Middleware = <TKey extends OnyxKey>(requestResponse: Promise<Response<TKey> | void>, request: OnyxRequest<TKey>) =>
-    requestResponse.then((response = {}) => {
+// The start of the last ReconnectApp that was sent again because a newer update was applied before its response
+let lastRepeatedUpdateIDFrom = 0;
+
+const SaveResponseInOnyx: Middleware = <TKey extends OnyxKey>(requestResponse: Promise<Response<TKey> | void>, request: OnyxRequest<TKey>) => {
+    // This runs when the request is sent. A ReconnectApp that starts before the client's ID at that point brings updates the client may have skipped.
+    const updateIDFrom = request.command === SIDE_EFFECT_REQUEST_COMMANDS.RECONNECT_APP ? Number(request.data?.updateIDFrom ?? CONST.DEFAULT_NUMBER_ID) : CONST.DEFAULT_NUMBER_ID;
+    const isFillingSkippedUpdates = !!updateIDFrom && updateIDFrom < OnyxUpdates.getPersistedLastUpdateID();
+
+    return requestResponse.then((response = {}) => {
         const onyxUpdates = response?.onyxData ?? [];
 
         // Sometimes we call requests that are successful but they don't have any response or any success/failure/finally data to set. Let's return early since
@@ -84,6 +92,27 @@ const SaveResponseInOnyx: Middleware = <TKey extends OnyxKey>(requestResponse: P
             });
         }
 
+        // OnyxUpdates.apply skips a response that ends before the client's ID, and no later update would bring what this one was meant to fill in.
+        // Ask for it again, and for everything if that happens twice in a row, so frequent updates can't keep this going.
+        if (isFillingSkippedUpdates && !!responseLastUpdateID && responseLastUpdateID < clientLastUpdateID) {
+            const shouldForceFull = lastRepeatedUpdateIDFrom === updateIDFrom;
+            lastRepeatedUpdateIDFrom = shouldForceFull ? 0 : updateIDFrom;
+            Log.info('[SaveResponseInOnyx] A newer update was applied before the ReconnectApp response, sending it again', false, {
+                updateIDFrom,
+                clientLastUpdateID,
+                responseLastUpdateID,
+                shouldForceFull,
+            });
+            return OnyxUpdates.apply(responseToApply).then((appliedResponse) => {
+                // While this request is still in the queue, another one from the same ID is dropped as a duplicate
+                getCurrentRequest().finally(() => reconnectApp(shouldForceFull ? undefined : updateIDFrom, shouldForceFull));
+                return appliedResponse;
+            });
+        }
+        if (isFillingSkippedUpdates) {
+            lastRepeatedUpdateIDFrom = 0;
+        }
+
         if (
             shouldApplyWithoutAdvancingLastUpdateID ||
             requestsToIgnoreLastUpdateID.has(request.command) ||
@@ -101,5 +130,6 @@ const SaveResponseInOnyx: Middleware = <TKey extends OnyxKey>(requestResponse: P
             shouldPauseQueue: true,
         });
     });
+};
 
 export default SaveResponseInOnyx;

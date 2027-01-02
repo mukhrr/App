@@ -185,13 +185,19 @@ describe('actions/App', () => {
             return mockFetch.mock.calls.map(([input]) => (typeof input === 'string' ? input.match(/api\/(OpenApp|ReconnectApp)\?/)?.[1] : undefined)).filter(Boolean);
         }
 
+        function getReconnectUpdateIDsFrom() {
+            return mockFetch.mock.calls
+                .filter(([input]) => typeof input === 'string' && input.includes('/ReconnectApp?'))
+                .map(([, options]) => {
+                    if (!(options?.body instanceof FormData)) {
+                        throw new Error('Expected ReconnectApp form data');
+                    }
+                    return options.body.get('updateIDFrom');
+                });
+        }
+
         function getReconnectUpdateIDFrom() {
-            const reconnectCall = mockFetch.mock.calls.find(([input]) => typeof input === 'string' && input.includes('/ReconnectApp?'));
-            const body = reconnectCall?.[1]?.body;
-            if (!(body instanceof FormData)) {
-                throw new Error('Expected ReconnectApp form data');
-            }
-            return body.get('updateIDFrom');
+            return getReconnectUpdateIDsFrom().at(0);
         }
 
         function delayStorage(key: typeof ONYXKEYS.NVP_TRY_NEW_DOT | typeof ONYXKEYS.NVP_TRY_FOCUS_MODE | typeof ONYXKEYS.HAS_LOADED_APP) {
@@ -299,6 +305,66 @@ describe('actions/App', () => {
                 // Then the account isn't downloaded again, and an update between 100 and 150 that the client never got is stored
                 expect(getAppRequests()).toEqual(['OpenApp', 'ReconnectApp']);
                 expect(getReconnectUpdateIDFrom()).toBe('100');
+                expect(await getOnyxValue(ONYXKEYS.PREFERRED_THEME)).toBe(CONST.THEME.DARK);
+            });
+
+            test.each([CONST.ONYX_UPDATE_TYPES.PUSHER, CONST.ONYX_UPDATE_TYPES.AIRSHIP])('gets the skipped updates when a newer %s update lands before the response', async (type) => {
+                // Given a fresh sign-in where the OpenApp ends at ID 100, a request without a previous ID moved the client to 150, and the server has an update in between
+                const storage = delayStorage(ONYXKEYS.NVP_TRY_NEW_DOT);
+                mockFetch.mockAPICommand(WRITE_COMMANDS.HANDLE_RESTRICTED_EVENT, () => ({lastUpdateID: 150, onyxData: []}));
+                const responseUpdateIDs = [150, 151];
+                mockFetch.mockAPICommand(WRITE_COMMANDS.RECONNECT_APP, () => ({
+                    previousUpdateID: 100,
+                    lastUpdateID: responseUpdateIDs.shift(),
+                    onyxData: [{onyxMethod: Onyx.METHOD.SET, key: ONYXKEYS.PREFERRED_THEME, value: CONST.THEME.DARK}],
+                }));
+                await startOpenApp({storedUpdateID: null, writeNextRequest: () => App.handleRestrictedEvent('test')});
+                await reconnect();
+                mockFetch.pause();
+                storage.release();
+                await waitForBatchedUpdates();
+
+                // When update 151 is applied while the ReconnectApp that ends at 150 is still on its way
+                await applyOnyxUpdatesReliably({type, previousUpdateID: 150, lastUpdateID: 151, updates: []});
+                await waitForBatchedUpdates();
+                await mockFetch.resume();
+                await waitForBatchedUpdates();
+
+                // Then the update between 100 and 150 is still stored, because no later update would bring it
+                expect(await getOnyxValue(ONYXKEYS.PREFERRED_THEME)).toBe(CONST.THEME.DARK);
+                expect(getAppRequests()).toEqual(['OpenApp', 'ReconnectApp', 'ReconnectApp']);
+            });
+
+            test('asks for all the data when newer updates land before two responses in a row', async () => {
+                // Given the same sign-in, on an account that gets a new update while each ReconnectApp is on its way
+                const storage = delayStorage(ONYXKEYS.NVP_TRY_NEW_DOT);
+                mockFetch.mockAPICommand(WRITE_COMMANDS.HANDLE_RESTRICTED_EVENT, () => ({lastUpdateID: 150, onyxData: []}));
+                const responseUpdateIDs = [150, 151, 152];
+                mockFetch.mockAPICommand(WRITE_COMMANDS.RECONNECT_APP, () => ({
+                    previousUpdateID: 100,
+                    lastUpdateID: responseUpdateIDs.shift(),
+                    onyxData: [{onyxMethod: Onyx.METHOD.SET, key: ONYXKEYS.PREFERRED_THEME, value: CONST.THEME.DARK}],
+                }));
+                await startOpenApp({storedUpdateID: null, writeNextRequest: () => App.handleRestrictedEvent('test')});
+                await reconnect();
+                mockFetch.pause();
+                storage.release();
+                await waitForBatchedUpdates();
+
+                // When a newer update is applied before the first response, and another one before the second
+                for (const previousUpdateID of [150, 151]) {
+                    await applyOnyxUpdatesReliably({type: CONST.ONYX_UPDATE_TYPES.PUSHER, previousUpdateID, lastUpdateID: previousUpdateID + 1, updates: []});
+                    await waitForBatchedUpdates();
+                    const resumed = mockFetch.resume();
+                    mockFetch.pause();
+                    await resumed;
+                    await waitForBatchedUpdates();
+                }
+                await mockFetch.resume();
+                await waitForBatchedUpdates();
+
+                // Then the third one is a full ReconnectApp, which is always stored, so the app can't keep asking for the same updates
+                expect(getReconnectUpdateIDsFrom()).toEqual(['100', '100', null]);
                 expect(await getOnyxValue(ONYXKEYS.PREFERRED_THEME)).toBe(CONST.THEME.DARK);
             });
 

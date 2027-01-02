@@ -125,6 +125,35 @@ describe('Middleware', () => {
             expect(await getOnyxValue(ONYXKEYS.ONYX_UPDATES_LAST_UPDATE_ID_APPLIED_TO_CLIENT)).toBe(clientLastUpdateID);
         });
 
+        test.each([
+            ['sends it again when it started before the client ID', 100, 1],
+            ['does not send it again when it started at the client ID', 150, 0],
+        ])('a ReconnectApp answered after a newer update: %s', async (_case, updateIDFrom, expectedCalls) => {
+            // Given a client at ID 150 that sends a ReconnectApp
+            const reconnectAppSpy = jest.spyOn(App, 'reconnectApp').mockImplementation(() => {});
+            await Onyx.merge(ONYXKEYS.ONYX_UPDATES_LAST_UPDATE_ID_APPLIED_TO_CLIENT, 150);
+            await waitForBatchedUpdates();
+            Request.addMiddleware(SaveResponseInOnyx);
+            let respond: (response: {jsonCode: number; lastUpdateID: number}) => void = () => {};
+            jest.spyOn(HttpUtils, 'xhr').mockReturnValueOnce(
+                new Promise((resolve) => {
+                    respond = resolve;
+                }),
+            );
+            const request = Request.processWithMiddleware({command: SIDE_EFFECT_REQUEST_COMMANDS.RECONNECT_APP, data: {updateIDFrom}});
+
+            // When update 152 is applied before the response that ends at 151
+            await Onyx.merge(ONYXKEYS.ONYX_UPDATES_LAST_UPDATE_ID_APPLIED_TO_CLIENT, 152);
+            await waitForBatchedUpdates();
+            respond({jsonCode: 200, lastUpdateID: 151});
+            await request;
+            await waitForBatchedUpdates();
+
+            // Then it is repeated only if the client may have skipped updates, because otherwise it already has everything up to 152
+            expect(reconnectAppSpy).toHaveBeenCalledTimes(expectedCalls);
+            reconnectAppSpy.mockRestore();
+        });
+
         describe('when the server no longer knows the client lastUpdateID', () => {
             beforeEach(() => {
                 jest.spyOn(App, 'reconnectApp').mockImplementation(() => {});
